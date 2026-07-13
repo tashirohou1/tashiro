@@ -1,0 +1,735 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title></title>弾避けゲーム</title>
+  <style>
+    :root { color-scheme: dark; }
+    html, body { margin:0; height:100%; background:#06070b; overflow:hidden; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; }
+    canvas { width:min(96vw, 920px); height:min(92vh, 760px); image-rendering: pixelated; background: radial-gradient(circle at 50% 40%, #101428 0%, #06070b 60%); border-radius:16px; box-shadow:0 20px 80px rgba(0,0,0,.6); }
+    #hud {
+      position: fixed; left: 16px; top: 14px; color: #e9ecff;
+      text-shadow: 0 1px 0 rgba(0,0,0,.5);
+      font-size: 14px; line-height: 1.45;
+      user-select:none;
+    }
+    .row { display:flex; gap:12px; flex-wrap:wrap; }
+    .chip { padding:4px 10px; border:1px solid rgba(160,175,255,.18); border-radius:999px; background: rgba(255,255,255,.04); }
+    #help {
+      position: fixed; right: 16px; bottom: 14px; color:#c9d0ff;
+      font-size: 12px; opacity:.9; user-select:none;
+      max-width: 360px;
+    }
+    kbd{
+      background: rgba(255,255,255,.06);
+      border: 1px solid rgba(160,175,255,.18);
+      border-bottom-color: rgba(160,175,255,.28);
+      border-radius: 8px;
+      padding: 1px 7px; font-size: 12px;
+      box-shadow: inset 0 -1px 0 rgba(0,0,0,.3);
+    }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="c" width="960" height="760"></canvas>
+  </div>
+  <div id="hud">
+    <div class="row">
+      <div class="chip">スコア: <span id="score">0</span></div>
+      <div class="chip">生命: <span id="hp">100</span></div>
+      <div class="chip">熱量: <span id="heat">0</span></div>
+      <div class="chip">ウェーブ: <span id="wave">1</span></div>
+    </div>
+    <div class="row" style="margin-top:6px">
+      <div class="chip">状態: <span id="state">PLAY</span></div>
+    </div>
+  </div>
+  <div id="help">
+    操作: <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> で移動 / <kbd>Space</kbd> ショット<br/>
+    熱量が溜まると強ショット / ボス弾は“渦”で判別 / なるべく無被弾で高スコア！
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const W = canvas.width, H = canvas.height;
+
+  const $score = document.getElementById('score');
+  const $hp = document.getElementById('hp');
+  const $heat = document.getElementById('heat');
+  const $wave = document.getElementById('wave');
+  const $state = document.getElementById('state');
+
+  // ゲーム状態
+  let state = "PLAY";
+  let score = 0;
+  let hp = 100;
+  let heat = 0;      // 強ショット用
+  let wave = 1;
+  let time = 0;
+  let shake = 0;
+
+  const keys = new Set();
+  addEventListener('keydown', e => {
+    keys.add(e.code);
+    if (e.code === 'Space') e.preventDefault();
+    if (e.code === 'KeyR' && state !== 'PLAY') reset();
+  });
+  addEventListener('keyup', e => keys.delete(e.code));
+
+  function clamp(v,a,b){ return v<a?a:v>b?b:v; }
+  function rand(a,b){ return a + Math.random()*(b-a); }
+  function lerp(a,b,t){ return a + (b-a)*t; }
+  function normAngle(a){
+    while(a<-Math.PI) a+=Math.PI*2;
+    while(a> Math.PI) a-=Math.PI*2;
+    return a;
+  }
+
+  // ちょい重くする: 低頻度で高コスト描画（残像グラデ/ブラーっぽい多重）
+  // ※ Canvas標準のフィルタは重いので“控えめに”
+  const trails = [];
+  function pushTrail(x,y,rad,life, hue){
+    trails.push({x,y,rad,life, t:0, hue});
+    if(trails.length>90) trails.shift();
+  }
+
+  // プレイヤー
+  const player = {
+    x: W*0.5, y: H*0.78,
+    vx: 0, vy: 0,
+    r: 12,
+    iFrames: 0,
+    heatShotCooldown: 0
+  };
+
+  // 敵弾・自弾・エフェクト
+  const bullets = [];     // 敵弾
+  const myBullets = [];  // 自弾
+  const sparks = [];
+
+  // ショット設定（重めにするため“密度/演出”を上げる）
+  const PLAYER_SPEED = 620; // px/s 相当
+  const DRAG = 0.88;
+  const FIRE_RATE = 10;    // base: frames
+  let fireTick = 0;
+
+  // ボス的なもの
+  const boss = {
+    active: false,
+    t: 0,
+    x: W*0.5,
+    y: H*0.18,
+    phase: 0,
+    hp: 300,
+    maxHp: 300
+  };
+
+  function reset(){
+    state = "PLAY";
+    score = 0;
+    hp = 100;
+    heat = 0;
+    wave = 1;
+    time = 0;
+    shake = 0;
+
+    bullets.length = 0;
+    myBullets.length = 0;
+    sparks.length = 0;
+    trails.length = 0;
+
+    Object.assign(player, { x: W*0.5, y: H*0.78, vx:0, vy:0, iFrames:0, heatShotCooldown:0 });
+    Object.assign(boss, { active:false, t:0, phase:0, x:W*0.5, y:H*0.18, hp:300, maxHp:300 });
+    $state.textContent = "PLAY";
+    updateHud();
+  }
+
+  function updateHud(){
+    $score.textContent = score|0;
+    $hp.textContent = hp|0;
+    $heat.textContent = heat|0;
+    $wave.textContent = wave|0;
+    $state.textContent = state;
+  }
+
+  function spawnSpark(x,y, count=16, baseHue=220){
+    for(let i=0;i<count;i++){
+      const a = rand(0, Math.PI*2);
+      const sp = rand(40, 240) * (0.7 + Math.random()*0.6);
+      const life = rand(0.25, 0.65);
+      sparks.push({
+        x,y,
+        vx: Math.cos(a)*sp,
+        vy: Math.sin(a)*sp,
+        t:0, life,
+        r: rand(1,2.7),
+        hue: baseHue + rand(-30,30)
+      });
+    }
+  }
+
+  function spawnEnemyPattern(kind, cx, cy, tLocal){
+    // 重め: “連続で複雑な軌道”を短時間で生成
+    // kind: 0雑魚、1ホーミング、2渦、3扇、4レーザー風（細い多段）
+    const n = kind===0 ? 10+wave*1.2 : kind===2 ? 22+wave*1.4 : kind===3 ? 14+wave*1.1 : 18+wave*1.2;
+
+    if(kind===2){
+      // 渦: 角度が時間で回転しつつ内側/外側に伸びる
+      const base = (tLocal*0.9) % (Math.PI*2);
+      for(let i=0;i<n;i++){
+        const u = i/(n-1);
+        const ang = base + u* Math.PI*2 * (0.7 + Math.sin(tLocal*0.07)*0.2);
+        const spd = 160 + 240*Math.pow(u,0.65) + wave*2;
+        const radial = 30 + 130*Math.sin(u*Math.PI);
+        bullets.push({
+          x: cx + Math.cos(ang)*radial*0.2,
+          y: cy + Math.sin(ang)*radial*0.2,
+          vx: Math.cos(ang)*spd,
+          vy: Math.sin(ang)*spd,
+          r: 3.0 + u*1.7,
+          t:0,
+          life: 2.6 + u*0.8,
+          kind: "swirl",
+          hue: 30 + u*60
+        });
+      }
+      return;
+    }
+
+    if(kind===1){
+      // ホーミング風: 初期速度＋プレイヤーへの微補正
+      for(let i=0;i<n;i++){
+        const a = rand(-Math.PI*0.75, -Math.PI*0.25) + Math.sin(tLocal*0.02+i)*0.15;
+        const spd = 190 + Math.random()*220 + wave*1.8;
+        bullets.push({
+          x: cx + rand(-18,18),
+          y: cy + rand(-12,12),
+          vx: Math.cos(a)*spd,
+          vy: Math.sin(a)*spd,
+          r: 2.6 + Math.random()*1.8,
+          t:0,
+          life: 3.2,
+          kind: "h"
+        });
+      }
+      return;
+    }
+
+    if(kind===3){
+      // 扇: 放物っぽい“振動”
+      for(let i=0;i<n;i++){
+        const u = i/(n-1);
+        const ang = lerp(-1.25, -0.45, u) + Math.sin(tLocal*0.03 + u*6)*0.12;
+        const spd = 220 + 240*u + wave*2.2;
+        bullets.push({
+          x: cx + rand(-10,10),
+          y: cy + rand(-8,8),
+          vx: Math.cos(ang)*spd,
+          vy: Math.sin(ang)*spd,
+          r: 3.0,
+          t:0,
+          life: 2.3 + u*0.8,
+          kind: "fan",
+          hue: 200 + u*60
+        });
+      }
+      return;
+    }
+
+    if(kind===4){
+      // レーザー風: 超短寿命の“多段弾”
+      for(let i=0;i<n;i++){
+        const u = i/(n-1);
+        const ang = lerp(-1.1, -0.2, u) + Math.sin(tLocal*0.05)*0.08;
+        const spd = 520 + u*180 + wave*3;
+        const life = 0.24 + u*0.10;
+        bullets.push({
+          x: cx, y: cy,
+          vx: Math.cos(ang)*spd,
+          vy: Math.sin(ang)*spd,
+          r: 2.2,
+          t:0,
+          life,
+          kind: "laser",
+          hue: 330 - u*120
+        });
+      }
+      return;
+    }
+
+    // kind===0
+    for(let i=0;i<n;i++){
+      const a = rand(-Math.PI*0.75, -Math.PI*0.2);
+      const spd = 140 + Math.random()*240 + wave*1.7;
+      bullets.push({
+        x: cx + rand(-80,80) * (1 - Math.random()*0.2),
+        y: cy + rand(-50,50),
+        vx: Math.cos(a)*spd,
+        vy: Math.sin(a)*spd,
+        r: 2.5 + Math.random()*1.5,
+        t:0,
+        life: 2.2 + Math.random()*1.2,
+        kind: "std",
+        hue: 40 + Math.random()*140
+      });
+    }
+  }
+
+  function shootMyBullet(x,y, dir= -Math.PI/2, strong=false){
+    const speed = strong ? 740 : 520;
+    const spread = strong ? 0.10 : 0.05;
+    const n = strong ? 7 : 1;
+
+    for(let i=0;i<n;i++){
+      const k = (n===1)?0:(i-(n-1)/2)/((n-1)/2);
+      const a = dir + k*spread + rand(-spread*0.15, spread*0.15);
+      myBullets.push({
+        x, y,
+        vx: Math.cos(a)*speed,
+        vy: Math.sin(a)*speed,
+        r: strong ? 3.5 : 3,
+        t:0,
+        life: strong ? 1.0 : 0.9,
+        kind: strong ? "strong" : "normal",
+        hue: strong ? 90 : 210
+      });
+    }
+  }
+
+  function rectCircleHit(ax,ay, r, bx,by, br){
+    const dx = ax-bx, dy=ay-by;
+    const rr = r+br;
+    return dx*dx+dy*dy <= rr*rr;
+  }
+
+  let last = performance.now();
+  function loop(now){
+    const dt = Math.min(0.033, (now-last)/1000);
+    last = now;
+    if(state === "PLAY"){
+      step(dt);
+      render(dt);
+      requestAnimationFrame(loop);
+    }
+  }
+
+  // スポーン制御（ウェーブ進行）
+  let waveTime = 0;
+  function step(dt){
+    time += dt;
+    waveTime += dt;
+    player.iFrames = Math.max(0, player.iFrames - dt);
+
+    // プレイヤー移動
+    let ax=0, ay=0;
+    if(keys.has('ArrowLeft') || keys.has('KeyA')) ax -= 1;
+    if(keys.has('ArrowRight')|| keys.has('KeyD')) ax += 1;
+    if(keys.has('ArrowUp')   || keys.has('KeyW')) ay -= 1;
+    if(keys.has('ArrowDown') || keys.has('KeyS')) ay += 1;
+
+    const len = Math.hypot(ax,ay) || 1;
+    ax/=len; ay/=len;
+
+    player.vx = lerp(player.vx, ax*PLAYER_SPEED, 1 - Math.pow(DRAG, dt*60));
+    player.vy = lerp(player.vy, ay*PLAYER_SPEED, 1 - Math.pow(DRAG, dt*60));
+
+    player.x += player.vx*dt;
+    player.y += player.vy*dt;
+    player.x = clamp(player.x, 28, W-28);
+    player.y = clamp(player.y, 90, H-44);
+
+    // 残像
+    if(Math.random() < 0.55){
+      const sp = Math.hypot(player.vx, player.vy);
+      const hue = 210 + Math.sin(time*6)*30;
+      pushTrail(player.x, player.y, 18 + sp*0.01, 0.18, hue);
+    }
+
+    // ショット
+    const wantFire = keys.has('Space');
+    fireTick += dt*60;
+    const baseRate = Math.max(5, FIRE_RATE - wave*0.18);
+    const canFire = fireTick >= baseRate/10;
+    if(wantFire && canFire){
+      fireTick = 0;
+      if(heat >= 100 && player.heatShotCooldown <= 0){
+        heat = 0;
+        player.heatShotCooldown = 1.1; // 強ショット後のクール
+        shootMyBullet(player.x, player.y-18, -Math.PI/2, true);
+        spawnSpark(player.x, player.y-18, 26, 120);
+      } else {
+        shootMyBullet(player.x, player.y-18, -Math.PI/2, false);
+      }
+    }
+    player.heatShotCooldown = Math.max(0, player.heatShotCooldown - dt);
+
+    // 敵弾生成
+    // ボス：一定ウェーブで出す（数ラウンドだけ濃くする）
+    const bossEvery = 5;
+    const isBossWave = (wave % bossEvery === 0);
+
+    if(!boss.active && waveTime > 6){
+      // 雑魚パターン
+      const phase = (waveTime % 9);
+      if(phase < 2){
+        spawnEnemyPattern(0, W*0.5 + Math.sin(time*0.9)*180, 120 + Math.sin(time*0.7)*40, time*0.7);
+      } else if(phase < 4){
+        spawnEnemyPattern(2, W*0.5, 130 + Math.cos(time*0.6)*30, time*1.2);
+      } else if(phase < 6){
+        spawnEnemyPattern(1, W*0.5 + Math.cos(time*0.5)*140, 100 + Math.sin(time*0.9)*40, time*0.9);
+      } else if(phase < 8){
+        spawnEnemyPattern(3, W*0.5 + Math.sin(time*0.8)*160, 150, time*0.5);
+      } else {
+        spawnEnemyPattern(4, W*0.5 + Math.sin(time*0.3)*120, 140, time*0.3);
+      }
+
+      // 次ウェーブ
+      if(waveTime > (isBossWave ? 10 : 9)){
+        wave++;
+        waveTime = 0;
+      }
+    }
+
+    // ボス起動
+    if(!boss.active && (wave % bossEvery===0) && waveTime < 0.01){
+      boss.active = true;
+      boss.t = 0;
+      boss.phase = 0;
+      boss.hp = boss.maxHp = 260 + wave*70;
+      spawnSpark(boss.x, boss.y, 60, 260);
+    }
+
+    if(boss.active){
+      boss.t += dt;
+      boss.x = W*0.5 + Math.sin(boss.t*0.8)*220 + Math.sin(boss.t*0.22)*60;
+      // ボス攻撃（重い）
+      const p = boss.t;
+      const ratio = boss.hp / boss.maxHp;
+
+      // いくつも同時に撒く
+      if(p < 0.35){
+        // 登場弾
+        spawnEnemyPattern(2, boss.x, boss.y, p);
+      } else {
+        const cadence = 0.25;
+        if(Math.floor((p)/cadence) !== Math.floor((p-dt)/cadence)){
+          const mode = (p<3.5) ? 2 : (p<6.0) ? 1 : (ratio>0.35) ? 3 : 4;
+          const kind = (ratio > 0.66) ? mode : (ratio > 0.35 ? 3 : 4);
+
+          // 重めに：連発で発生
+          spawnEnemyPattern(kind, boss.x, boss.y, p*1.3);
+
+          if(kind === 1 || kind === 3){
+            // 追加で細かい散弾
+            if(Math.random() < 0.75) spawnEnemyPattern(0, boss.x + rand(-90,90), boss.y + rand(-20,20), p*0.7);
+          }
+        }
+      }
+
+      // ボス撃破
+      if(boss.hp <= 0){
+        boss.active = false;
+        // ボーナス
+        score += 5000 + wave*220;
+        heat = Math.min(100, heat + 40);
+        shake = 0.9;
+        spawnSpark(boss.x, boss.y, 120, 60);
+        wave++;
+        waveTime = 0;
+      }
+    }
+
+    // 敵弾更新＋当たり判定
+    for(let i=bullets.length-1;i>=0;i--){
+      const b = bullets[i];
+      b.t += dt;
+      // ホーミング風
+      if(b.kind === "h"){
+        const dx = player.x - b.x, dy = player.y - b.y;
+        const ang = Math.atan2(dy, dx);
+        const targetV = 320;
+        const desiredVx = Math.cos(ang)*targetV;
+        const desiredVy = Math.sin(ang)*targetV;
+        b.vx = lerp(b.vx, desiredVx, 1 - Math.pow(0.25, dt*60));
+        b.vy = lerp(b.vy, desiredVy, 1 - Math.pow(0.25, dt*60));
+      } else if(b.kind === "swirl"){
+        // 渦: 微変調でカーブ
+        const turn = Math.sin((b.t*5) + b.x*0.01)*120;
+        const sp = Math.hypot(b.vx, b.vy) || 1;
+        const ang = Math.atan2(b.vy, b.vx) + (turn/sp)*dt*0.8;
+        b.vx = Math.cos(ang)*sp;
+        b.vy = Math.sin(ang)*sp;
+      } else if(b.kind === "fan"){
+        const turn = Math.cos(b.t*8 + b.x*0.02)*90;
+        const sp = Math.hypot(b.vx, b.vy) || 1;
+        const ang = Math.atan2(b.vy, b.vx) + (turn/sp)*dt;
+        b.vx = Math.cos(ang)*sp;
+        b.vy = Math.sin(ang)*sp;
+      }
+
+      b.x += b.vx*dt;
+      b.y += b.vy*dt;
+
+      // 自弾と衝突
+      for(let j=myBullets.length-1;j>=0;j--){
+        const mb = myBullets[j];
+        if(mb && rectCircleHit(b.x,b.y,b.r, mb.x,mb.y, mb.r)){
+          // 弾消滅（密集なので減衰処理）
+          bullets.splice(i,1);
+          myBullets.splice(j,1);
+
+          // ボーナス
+          const bonus = (mb.kind==="strong") ? 40 : 20;
+          score += bonus + (b.kind==="laser"?10:0) + Math.floor(heat*0.1);
+
+          // エフェクト
+          shake = Math.max(shake, 0.25);
+          spawnSpark(b.x,b.y, 14 + (mb.kind==="strong"?10:0), b.hue||220);
+          // 熱が溜まる（狙いどころ）
+          heat = clamp(heat + (mb.kind==="strong" ? 18 : 10), 0, 120);
+
+          break;
+        }
+      }
+
+      // プレイヤー当たり
+      if(state==="PLAY" && rectCircleHit(player.x,player.y, player.r, b.x,b.y, b.r)){
+        if(player.iFrames <= 0 && boss.active){ // ボス中は少し厳しめに
+          player.iFrames = 1.0;
+          hp -= (b.kind==="laser" ? 9 : 7);
+        } else if(player.iFrames <= 0){
+          player.iFrames = 0.8;
+          hp -= 7;
+        }
+        shake = Math.max(shake, 0.75);
+        spawnSpark(player.x, player.y, 60, 350);
+        // 熱は少し減る
+        heat = clamp(heat - 25, 0, 120);
+        bullets.splice(i,1);
+        if(hp <= 0){
+          hp = 0;
+          state = "GAMEOVER";
+          $state.textContent = "GAMEOVER (Rでリスタート)";
+          updateHud();
+          return;
+        }
+      }
+
+      // 画面外/寿命
+      const out = (b.x<-80||b.x>W+80||b.y<-120||b.y>H+80);
+      if(out || b.t > b.life) bullets.splice(i,1);
+    }
+
+    // 自弾更新
+    for(let i=myBullets.length-1;i>=0;i--){
+      const mb = myBullets[i];
+      mb.t += dt;
+      mb.x += mb.vx*dt;
+      mb.y += mb.vy*dt;
+
+      if(mb.x<-60||mb.x>W+60||mb.y<-60||mb.y>H+60||mb.t>mb.life){
+        myBullets.splice(i,1);
+      }
+    }
+
+    // ボス当たり: 自弾がボス中心に当たったら
+    if(boss.active){
+      const bx = boss.x, by = boss.y;
+      const br = 58;
+      for(let i=myBullets.length-1;i>=0;i--){
+        const mb = myBullets[i];
+        if(rectCircleHit(bx,by, br, mb.x,mb.y, mb.r)){
+          const dmg = (mb.kind==="strong") ? 28 : 16;
+          boss.hp -= dmg;
+          myBullets.splice(i,1);
+          shake = Math.max(shake, 0.35);
+          spawnSpark(bx,by, 16, 120);
+          score += 80 + wave*4;
+          heat = clamp(heat + (mb.kind==="strong" ? 12 : 7), 0, 120);
+        }
+      }
+    }
+
+    // エフェクト更新
+    for(let i=sparks.length-1;i>=0;i--){
+      const s = sparks[i];
+      s.t += dt;
+      s.x += s.vx*dt;
+      s.y += s.vy*dt;
+      s.vx *= Math.pow(0.12, dt); // 減衰
+      s.vy *= Math.pow(0.12, dt);
+      if(s.t > s.life) sparks.splice(i,1);
+    }
+
+    // HUD
+    // 強ショットや撃破時に更新が少し遅れるのを防ぐ
+    updateHud();
+  }
+
+  function render(dt){
+    // 揺れ
+    const sx = shake>0 ? (Math.random()*2-1)*6*shake : 0;
+    const sy = shake>0 ? (Math.random()*2-1)*6*shake : 0;
+    shake *= Math.pow(0.002, dt*60);
+
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    // 背景：重めに“薄残像”を作る（少しチラつくけど面白い）
+    ctx.globalAlpha = 0.18;
+    ctx.fillStyle = '#04050a';
+    ctx.fillRect(0,0,W,H);
+    ctx.globalAlpha = 1;
+
+    // トレイル描画
+    for(let i=0;i<trails.length;i++){
+      const tr = trails[i];
+      tr.t += dt;
+      const a = Math.max(0, 1 - tr.t/tr.life);
+      if(a<=0){ trails.splice(i--,1); continue; }
+
+      const r = tr.rad * (0.85 + (1-a)*0.45);
+      ctx.beginPath();
+      const grd = ctx.createRadialGradient(tr.x,tr.y, 0, tr.x,tr.y, r);
+      grd.addColorStop(0, `hsla(${tr.hue}, 100%, 70%, ${0.18*a})`);
+      grd.addColorStop(1, `hsla(${tr.hue+40}, 100%, 45%, 0)`);
+      ctx.fillStyle = grd;
+      ctx.arc(tr.x,tr.y,r,0,Math.PI*2);
+      ctx.fill();
+    }
+
+    // 自弾
+    for(let i=0;i<myBullets.length;i++){
+      const b = myBullets[i];
+      ctx.fillStyle = b.kind==="strong" ? 'rgba(140,255,170,.9)' : 'rgba(120,190,255,.95)';
+      ctx.beginPath();
+      ctx.arc(b.x,b.y,b.r,0,Math.PI*2);
+      ctx.fill();
+
+      if(b.kind==="strong"){
+        ctx.globalAlpha = 0.65;
+        ctx.strokeStyle = 'rgba(180,255,210,.7)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(b.x,b.y,b.r*2.1,0,Math.PI*2);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // 敵弾
+    for(let i=0;i<bullets.length;i++){
+      const b = bullets[i];
+      const hue = b.hue ?? 40;
+      if(b.kind==="laser"){
+        // レーザー風：短い棒っぽく
+        const sp = Math.hypot(b.vx, b.vy) || 1;
+        const ux = b.vx/sp, uy = b.vy/sp;
+        const len = 14 + sp*0.01;
+        ctx.strokeStyle = `hsla(${hue}, 100%, 65%, .85)`;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(b.x-ux*len*0.4, b.y-uy*len*0.4);
+        ctx.lineTo(b.x+ux*len*0.8, b.y+uy*len*0.8);
+        ctx.stroke();
+      } else {
+        // ちょい重め：多重塗り
+        ctx.globalAlpha = 0.9;
+        ctx.fillStyle = `hsla(${hue}, 100%, 65%, .9)`;
+        ctx.beginPath();
+        ctx.arc(b.x,b.y,b.r,0,Math.PI*2);
+        ctx.fill();
+
+        ctx.globalAlpha = 0.35;
+        ctx.fillStyle = `hsla(${hue+30}, 100%, 60%, .35)`;
+        ctx.beginPath();
+        ctx.arc(b.x,b.y,b.r*2.2,0,Math.PI*2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // ボス
+    if(boss.active){
+      const pulse = 0.5 + 0.5*Math.sin(boss.t*6);
+      // 本体
+      const g = ctx.createRadialGradient(boss.x,boss.y, 8, boss.x,boss.y, 85);
+      g.addColorStop(0, `rgba(255,120,220,${0.35+0.2*pulse})`);
+      g.addColorStop(0.45, `rgba(120,90,255,${0.18+0.12*pulse})`);
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(boss.x,boss.y, 90, 0, Math.PI*2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255,180,245,.55)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(boss.x,boss.y, 52 + pulse*10, 0, Math.PI*2);
+      ctx.stroke();
+
+      // ダメージバー
+      const r = boss.hp/boss.maxHp;
+      ctx.fillStyle = 'rgba(255,255,255,.08)';
+      ctx.fillRect(W*0.12, 20, W*0.76, 10);
+      ctx.fillStyle = 'rgba(255,90,180,.85)';
+      ctx.fillRect(W*0.12, 20, W*0.76*r, 10);
+    }
+
+    // プレイヤー
+    const invis = player.iFrames>0;
+    const pHue = 200 + Math.sin(time*7)*40;
+    ctx.save();
+    ctx.globalAlpha = invis ? 0.55 : 1;
+    ctx.fillStyle = `hsla(${pHue}, 100%, 70%, .95)`;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, player.r, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.globalAlpha = 0.4;
+    ctx.fillStyle = `hsla(${pHue+40}, 100%, 60%, .35)`;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, player.r*2.2, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+
+    // スパーク
+    for(let i=0;i<sparks.length;i++){
+      const s = sparks[i];
+      const a = Math.max(0, 1 - s.t/s.life);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = `hsla(${s.hue},100%,70%,${a})`;
+      ctx.beginPath();
+      ctx.arc(s.x,s.y, s.r*(0.7+0.6*(1-a)),0,Math.PI*2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // ヒートエフェクト
+    ctx.fillStyle = 'rgba(255,255,255,.06)';
+    ctx.fillRect(W*0.12, H-28, W*0.76, 12);
+    ctx.fillStyle = 'rgba(120,255,180,.85)';
+    ctx.fillRect(W*0.12, H-28, W*0.76*clamp(heat/100,0,1), 12);
+    ctx.strokeStyle = 'rgba(120,255,180,.35)';
+    ctx.strokeRect(W*0.12, H-28, W*0.76, 12);
+
+    ctx.restore();
+
+    // 重さ対策：弾数が増えすぎたら間引く
+    if(bullets.length > 1200){
+      bullets.splice(0, bullets.length-1200);
+    }
+    if(myBullets.length > 260) myBullets.splice(0, myBullets.length-260);
+  }
+
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
